@@ -1142,6 +1142,12 @@ def _run_sync_in_new_thread(func):
             result = IOLoop.current().run_sync(func)
         except BaseException as _exception:
             exception = _exception
+        finally:
+            # Without this, Tornado keeps every loop alive in
+            # IOLoop._ioloop_for_asyncio: 3 file descriptors and the DNS
+            # executor thread leak on every call
+            IOLoop.current().close(all_fds=True)
+            asyncio.set_event_loop(None)
 
     thread = threading.Thread(target=_func)
     thread.start()

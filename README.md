@@ -1,6 +1,6 @@
 # Jupyter S3
 
-Jupyter Notebook Contents Manager for AWS S3.
+Jupyter Server (JupyterLab, Notebook 7) Contents Manager for AWS S3.
 
 
 ## Installation
@@ -12,13 +12,15 @@ pip install jupyters3
 
 ## Configuration
 
-To configure Jupyter Notebook to use JupyterS3, you can add the following to your notebook config file.
+To configure Jupyter Server to use JupyterS3, you can add the following to `jupyter_server_config.py`.
 
 ```python
 from jupyters3 import JupyterS3, JupyterS3SecretAccessKeyAuthentication
 c = get_config()
-c.NotebookApp.contents_manager_class = JupyterS3
+c.ServerApp.contents_manager_class = JupyterS3
 ```
+
+JupyterS3 is an `AsyncContentsManager`, so it needs `jupyter_server`: the classic Notebook 6 server (`c.NotebookApp`) is not supported.
 
 and _must_ also set the following settings on `c.JupyterS3` in your config file.
 
@@ -103,16 +105,16 @@ c.JupyterS3EC2RoleAuthentication.role_name = 'my-iam-role-name'
 
 ## Differences from S3Contents
 
-- There are no extra dependencies over those already required for Jupyter Notebook. Specifically, there is no virtual filesystem library such as S3FS used, boto3 is not used, and Tornado is used as the HTTP client.
+- The only dependency beyond those of Jupyter Server is `tenacity`, for retries. Specifically, there is no virtual filesystem library such as S3FS used, boto3 is not used, and Tornado is used as the HTTP client.
 
 - Checkpoints are also saved to S3, under the key `<file_name>/.checkpoints/`.
 
 - Multiple checkpoints are saved.
 
-- The event loop is mostly not blocked during requests to S3. There are some exceptions due to Jupyter Notebook expecting certain requests to block.
+- The event loop is not blocked during requests to S3.
 
 - Uploading arbitrary files, such as JPEGs, and viewing them in Jupyter or downloading them, works.
 
 - Copying and renaming files don't download or re-upload object data from or to S3. "PUT Object - Copy" is used instead.
 
-- Folders are created using a 0 byte object with key suffix `/` (forward slash). A single forward slash suffix is consistent with both the AWS Console and AWS AppStream.
+- Folders are created using a 0 byte object with key suffix `/` (forward slash). A single forward slash suffix is consistent with both the AWS Console and AWS AppStream. A prefix that has objects under it but no such object is also shown as a folder.

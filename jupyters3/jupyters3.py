@@ -1,4 +1,3 @@
-import asyncio
 import base64
 from collections import namedtuple
 import datetime
@@ -9,7 +8,6 @@ import itertools
 import json
 import mimetypes
 import os
-import threading
 import re
 import time
 import urllib
@@ -28,7 +26,6 @@ from tenacity import (
     wait_exponential,
 )
 
-from tornado.ioloop import IOLoop
 from tornado.locks import Lock
 from tornado.web import HTTPError as HTTPServerError
 from traitlets.config.configurable import Configurable
@@ -44,7 +41,7 @@ from traitlets import (
 import nbformat
 from nbformat.v4 import new_notebook
 
-from jupyter_server.services.contents.manager import ContentsManager
+from jupyter_server.services.contents.manager import AsyncContentsManager
 
 DIRECTORY_SUFFIX = "/"
 NOTEBOOK_SUFFIX = ".ipynb"
@@ -122,12 +119,24 @@ REQUEST_TIMEOUT_SECONDS = 300
 MAX_BODY_BYTES = 1024 * 1024 * 1024
 CREDENTIALS_REFRESH_MARGIN = datetime.timedelta(minutes=5)
 
-# (1) Single HTTP client
-HTTP_CLIENT = AsyncHTTPClient(
-    max_clients=64,
-    max_buffer_size=MAX_BODY_BYTES,
-    max_body_size=MAX_BODY_BYTES,
-)
+# Renames copy this many objects at the same time
+COPY_CONCURRENCY = 16
+
+# (1) Single HTTP client, created on first use so it belongs to the event
+# loop of the server. Tornado's simple client opens a connection per request
+_http_client_instance = None
+
+
+def _http_client():
+    global _http_client_instance
+    if _http_client_instance is None:
+        _http_client_instance = AsyncHTTPClient(
+            force_instance=True,
+            max_clients=64,
+            max_buffer_size=MAX_BODY_BYTES,
+            max_body_size=MAX_BODY_BYTES,
+        )
+    return _http_client_instance
 
 
 # (2) Small LRU cache for MIME look-ups
@@ -142,7 +151,7 @@ _COPY_REGEX = re.compile(r"\-Copy\d*\.")
 
 class Datetime(TraitType):
     klass = datetime.datetime
-    default_value = datetime.datetime(1900, 1, 1, tzinfo=UTC)
+    default_value = datetime.datetime(1900, 1, 1)
 
 
 class JupyterS3Authentication(Configurable):
@@ -168,7 +177,7 @@ class JupyterS3ECSRoleAuthentication(JupyterS3Authentication):
     aws_access_key_id = Unicode()
     aws_secret_access_key = Unicode()
     pre_auth_headers = Dict()
-    expiration = Datetime()
+    expiration = Datetime(datetime.datetime(1900, 1, 1, tzinfo=UTC))
 
     @gen.coroutine
     def get_credentials(self):
@@ -199,7 +208,7 @@ class JupyterS3ECSRoleAuthentication(JupyterS3Authentication):
         )
 
 
-class JupyterS3(ContentsManager):
+class JupyterS3(AsyncContentsManager):
     aws_s3_bucket = Unicode(config=True)
     aws_s3_host = Unicode(config=True)
     aws_region = Unicode(config=True)
@@ -237,29 +246,20 @@ class JupyterS3(ContentsManager):
     def is_hidden(self, path):
         return False
 
-    # The next functions are not expected to be coroutines
-    # or return futures. They have to block the event loop.
+    # jupyter_server awaits every call on an AsyncContentsManager, so
+    # nothing here blocks the event loop of the server
 
+    @gen.coroutine
     def dir_exists(self, path):
-        @gen.coroutine
-        def dir_exists_async():
-            return (yield _dir_exists(self._context(), path))
+        return (yield _dir_exists(self._context(), path))
 
-        return _run_sync_in_new_thread(dir_exists_async)
-
+    @gen.coroutine
     def file_exists(self, path):
-        @gen.coroutine
-        def file_exists_async():
-            return (yield _file_exists(self._context(), path))
+        return (yield _file_exists(self._context(), path))
 
-        return _run_sync_in_new_thread(file_exists_async)
-
-    def get(self, path, content=True, type=None, format=None):
-        @gen.coroutine
-        def get_async():
-            return (yield _get(self._context(), path, content, type, format))
-
-        return _run_sync_in_new_thread(get_async)
+    @gen.coroutine
+    def get(self, path, content=True, type=None, format=None, **kwargs):
+        return (yield _get(self._context(), path, content, type, format))
 
     @gen.coroutine
     def save(self, model, path):
@@ -385,15 +385,12 @@ def _dir_exists(context, path):
     if _is_root(path):
         return True
 
-    # 1️⃣ traditional folder-marker object (kept for backward-compat)
-    if (yield _file_exists(context, path + DIRECTORY_SUFFIX)):
-        return True
-
-    # 2️⃣ otherwise: does *anything* live under this prefix?
+    # Does anything live under this prefix? A single key is enough, and
+    # that includes the folder-marker object, whose key is the prefix itself
     key_prefix = _key(context, path)
     key_prefix = key_prefix if key_prefix.endswith("/") else key_prefix + "/"
 
-    keys, dirs = yield _list_immediate_child_keys_and_directories(context, key_prefix)
+    keys, dirs = yield _list_keys(context, key_prefix, "/", max_keys=1)
     return bool(keys or dirs)
 
 
@@ -431,13 +428,18 @@ def _exists(context, path):
 
 @gen.coroutine
 def _get(context, path, content, type, format):
-    type_to_get = type if type is not None else (yield _type_from_path(context, path))
-    format_to_get = (
-        format
-        if format is not None
-        else _format_from_type_and_path(context, type_to_get, path)
-    )
     try:
+        if type is None and not _is_root(path) and not path.endswith(NOTEBOOK_SUFFIX):
+            return (yield _get_file_or_directory(context, path, content, format))
+
+        type_to_get = (
+            type if type is not None else (yield _type_from_path(context, path))
+        )
+        format_to_get = (
+            format
+            if format is not None
+            else _format_from_type_and_path(context, type_to_get, path)
+        )
         return (yield GETTERS[(type_to_get, format_to_get)](context, path, content))
     except HTTPClientError as exc:
         # The key really is missing (404) or access-denied (403):
@@ -445,6 +447,52 @@ def _get(context, path, content, type, format):
         if exc.code in (403, 404):
             raise HTTPServerError(exc.code, "No such file or directory")
         raise
+
+
+# JupyterLab asks for most paths without saying what they are, and lists the
+# open directory every few seconds. Rather than checking the type first and
+# fetching afterwards, fetch as the most likely type and fall back
+@gen.coroutine
+def _get_file_or_directory(context, path, content, format):
+    directory_first = "." not in _final_path_component(path)
+
+    if directory_first:
+        model = yield _get_directory_if_exists(context, path, content)
+        if model is not None:
+            return model
+
+    file_format = (
+        format
+        if format in ("text", "base64")
+        else _format_from_type_and_path(context, "file", path)
+    )
+    try:
+        return (yield GETTERS[("file", file_format)](context, path, content))
+    except HTTPClientError as exc:
+        if directory_first or exc.code not in (403, 404):
+            raise
+
+    model = yield _get_directory_if_exists(context, path, content)
+    if model is None:
+        raise HTTPServerError(404, "No such file or directory")
+    return model
+
+
+@gen.coroutine
+def _get_directory_if_exists(context, path, content):
+    if not content:
+        exists = yield _dir_exists(context, path)
+        return (yield _get_directory(context, path, False)) if exists else None
+
+    # The listing includes the folder-marker object, so an existing
+    # directory is never empty here
+    key = _key(context, path)
+    keys, directories = yield _list_immediate_child_keys_and_directories(
+        context, key + "/"
+    )
+    if not keys and not directories:
+        return None
+    return _directory_model(context, path, True, keys, directories)
 
 
 @gen.coroutine
@@ -531,7 +579,10 @@ def _get_directory(context, path, content):
         if content
         else ([], [])
     )
+    return _directory_model(context, path, content, keys, directories)
 
+
+def _directory_model(context, path, content, keys, directories):
     all_keys = {key for (key, _) in keys}
 
     return {
@@ -787,10 +838,14 @@ def _rename(context, old_path, new_path):
     # from DELETE, that the DELETE hasn't happened: even checking if the file is still there
     # isn't bulletproof due to eventual consistency. So we risk duplicate files over risking
     # deleted files
-    for source_key, target_key in object_key + sorted(
-        descendants, key=lambda k: _copy_sort_key(k[0])
-    ):
-        yield _copy_key(context, source_key, target_key)
+    copies = object_key + sorted(descendants, key=lambda k: _copy_sort_key(k[0]))
+    for i in range(0, len(copies), COPY_CONCURRENCY):
+        yield gen.multi(
+            [
+                _copy_key(context, source_key, target_key)
+                for source_key, target_key in copies[i : i + COPY_CONCURRENCY]
+            ]
+        )
 
     yield _delete_keys(
         context,
@@ -940,9 +995,10 @@ def _list_all_descendant_keys(context, key_prefix):
 
 
 @gen.coroutine
-def _list_keys(context, key_prefix, delimeter):
+def _list_keys(context, key_prefix, delimeter, max_keys=None):
+    # With max_keys, only that many results are returned, from a single request
     common_query = {
-        "max-keys": "1000",
+        "max-keys": str(max_keys) if max_keys is not None else "1000",
         "list-type": "2",
     }
 
@@ -993,7 +1049,7 @@ def _list_keys(context, key_prefix, delimeter):
         return (next_token, keys, directories)
 
     token, keys, directories = yield _list_first_page()
-    while token:
+    while token and max_keys is None:
         token, keys_page, directories_page = yield _list_later_page(token)
         keys.extend(keys_page)
         directories.extend(directories_page)
@@ -1083,7 +1139,7 @@ def _retryable(exc):
 @gen.coroutine
 def _fetch_with_retry(request):
     """Thin wrapper around the shared AsyncHTTPClient with back-off."""
-    response = yield HTTP_CLIENT.fetch(request)
+    response = yield _http_client().fetch(request)
     return response
 
 
@@ -1160,35 +1216,6 @@ def _aws_sig_v4_headers(
         "Authorization": f"{algorithm} Credential={access_key_id}/{credential_scope}, "
         f"SignedHeaders={signed_headers}, Signature=" + signature(),
     }
-
-
-def _run_sync_in_new_thread(func):
-    result = None
-    exception = None
-
-    def _func():
-        nonlocal result
-        nonlocal exception
-        asyncio.set_event_loop(asyncio.new_event_loop())
-        try:
-            result = IOLoop.current().run_sync(func)
-        except BaseException as _exception:
-            exception = _exception
-        finally:
-            # Without this, Tornado keeps every loop alive in
-            # IOLoop._ioloop_for_asyncio: 3 file descriptors and the DNS
-            # executor thread leak on every call
-            IOLoop.current().close(all_fds=True)
-            asyncio.set_event_loop(None)
-
-    thread = threading.Thread(target=_func)
-    thread.start()
-    thread.join()
-
-    if exception is not None:
-        raise exception
-    else:
-        return result
 
 
 GETTERS = {

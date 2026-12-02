@@ -113,8 +113,21 @@ class ExpiringDict:
 # ---------------------------------------------------------------------
 # Helpers shared across the module
 
-# (1) Single HTTP client for connection pooling / DNS cache
-HTTP_CLIENT = AsyncHTTPClient(max_clients=64)
+UTC = datetime.timezone.utc
+
+# Tornado's defaults are 20 seconds per request and 100 MB per response,
+# which is too little for large objects
+CONNECT_TIMEOUT_SECONDS = 10
+REQUEST_TIMEOUT_SECONDS = 300
+MAX_BODY_BYTES = 1024 * 1024 * 1024
+CREDENTIALS_REFRESH_MARGIN = datetime.timedelta(minutes=5)
+
+# (1) Single HTTP client
+HTTP_CLIENT = AsyncHTTPClient(
+    max_clients=64,
+    max_buffer_size=MAX_BODY_BYTES,
+    max_body_size=MAX_BODY_BYTES,
+)
 
 
 # (2) Small LRU cache for MIME look-ups
@@ -129,7 +142,7 @@ _COPY_REGEX = re.compile(r"\-Copy\d*\.")
 
 class Datetime(TraitType):
     klass = datetime.datetime
-    default_value = datetime.datetime(1900, 1, 1)
+    default_value = datetime.datetime(1900, 1, 1, tzinfo=UTC)
 
 
 class JupyterS3Authentication(Configurable):
@@ -159,9 +172,9 @@ class JupyterS3ECSRoleAuthentication(JupyterS3Authentication):
 
     @gen.coroutine
     def get_credentials(self):
-        now = datetime.datetime.now()
+        now = datetime.datetime.now(UTC)
 
-        if now > self.expiration:
+        if now > self.expiration - CREDENTIALS_REFRESH_MARGIN:
             request = HTTPRequest(
                 "http://169.254.170.2"
                 + os.environ["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"],
@@ -177,7 +190,7 @@ class JupyterS3ECSRoleAuthentication(JupyterS3Authentication):
             }
             self.expiration = datetime.datetime.strptime(
                 creds["Expiration"], "%Y-%m-%dT%H:%M:%SZ"
-            )
+            ).replace(tzinfo=UTC)
 
         return AwsCreds(
             access_key_id=self.aws_access_key_id,
@@ -260,8 +273,11 @@ class JupyterS3(ContentsManager):
 
     @gen.coroutine
     def update(self, model, path):
+        new_path = model.get("path", path)
+        if new_path.strip("/") == path.strip("/"):
+            return (yield _get(self._context(), path, False, None, None))
         with (yield self.write_lock.acquire()):
-            return (yield _rename(self._context(), path, model["path"]))
+            return (yield _rename(self._context(), path, new_path))
 
     @gen.coroutine
     def new_untitled(self, path="", type="", ext=""):
@@ -389,22 +405,19 @@ def _is_root(path):
 
 @gen.coroutine
 def _file_exists(context, path):
-    # print("IN file exist")
     @gen.coroutine
     def key_exists():
-        # print("IN KEY EXIST")
         key = _key(context, path)
         try:
             response = yield _make_s3_request(context, "HEAD", "/" + key, {}, {}, b"")
-            context.logger.debug("HEAD %s â†’ %s", key, response.code)
+            context.logger.debug("HEAD %s -> %s", key, response.code)
 
         except HTTPClientError as exception:
-            # print("Error in checking key")
-            if exception.response.code != 404 and exception.response.code != 403:
+            if exception.code not in (403, 404):
                 raise HTTPServerError(
-                    exception.response.code, "Error checking if S3 exists"
+                    _server_error_code(exception), "Error checking if S3 exists"
                 )
-            response = exception.response
+            return False
 
         return response.code == 200
 
@@ -429,8 +442,8 @@ def _get(context, path, content, type, format):
     except HTTPClientError as exc:
         # The key really is missing (404) or access-denied (403):
         # surface as a normal 404 so JupyterLab shows a toast instead of 500.
-        if exc.response.code in (403, 404):
-            raise HTTPServerError(exc.response.code, "No such file or directory")
+        if exc.code in (403, 404):
+            raise HTTPServerError(exc.code, "No such file or directory")
         raise
 
 
@@ -449,12 +462,10 @@ def _get_notebook(context, path, content):
 
 
 def _clean_json(nb):
-    stringified = ""
-    for cell in nb["cells"]:
-        for source in cell["source"]:
-            stringified = stringified + source
-            cell["source"] = stringified
-        stringified = ""
+    for cell in nb.get("cells", []):
+        source = cell.get("source")
+        if isinstance(source, list):
+            cell["source"] = "".join(source)
     return nb
 
 
@@ -497,7 +508,7 @@ def _get_any(context, path, content, type, mimetype, format, decode):
     last_modified_str = response.headers["Last-Modified"]
     last_modified = datetime.datetime.strptime(
         last_modified_str, "%a, %d %b %Y %H:%M:%S GMT"
-    )
+    ).replace(tzinfo=UTC)
     return {
         "name": _final_path_component(path),
         "path": path,
@@ -529,8 +540,8 @@ def _get_directory(context, path, content):
         "type": "directory",
         "mimetype": None,
         "writable": True,
-        "last_modified": datetime.datetime.fromtimestamp(86400),
-        "created": datetime.datetime.fromtimestamp(86400),
+        "last_modified": datetime.datetime.fromtimestamp(86400, tz=UTC),
+        "created": datetime.datetime.fromtimestamp(86400, tz=UTC),
         "format": "json" if content else None,
         "content": (
             (
@@ -648,7 +659,7 @@ def _save_chunk(context, chunk, content_bytes, path, type, mimetype):
         del context.multipart_uploads[path]
         return (yield _save_bytes(context, combined_bytes, path, type, mimetype))
     else:
-        return _saved_model(path, type, mimetype, datetime.datetime.now())
+        return _saved_model(path, type, mimetype, datetime.datetime.now(UTC))
 
 
 @gen.coroutine
@@ -659,7 +670,7 @@ def _save_bytes(context, content_bytes, path, type, mimetype):
     last_modified_str = response.headers["Date"]
     last_modified = datetime.datetime.strptime(
         last_modified_str, "%a, %d %b %Y %H:%M:%S GMT"
-    )
+    ).replace(tzinfo=UTC)
     return _saved_model(path, type, mimetype, last_modified)
 
 
@@ -767,7 +778,7 @@ def _rename(context, old_path, new_path):
 
     object_key = [] if type == "directory" else [(old_key, new_key)]
 
-    renames = object_key + [
+    descendants = [
         (key, replace_key_prefix(key))
         for (key, _) in (yield _list_all_descendant_keys(context, old_key + "/"))
     ]
@@ -776,15 +787,20 @@ def _rename(context, old_path, new_path):
     # from DELETE, that the DELETE hasn't happened: even checking if the file is still there
     # isn't bulletproof due to eventual consistency. So we risk duplicate files over risking
     # deleted files
-    for old_key, new_key in object_key + sorted(
-        renames, key=lambda k: _copy_sort_key(k[0])
+    for source_key, target_key in object_key + sorted(
+        descendants, key=lambda k: _copy_sort_key(k[0])
     ):
-        yield _copy_key(context, old_key, new_key)
+        yield _copy_key(context, source_key, target_key)
 
-    for old_key, _ in (
-        sorted(renames, key=lambda k: _delete_sort_key(k[0])) + object_key
-    ):
-        yield _delete_key(context, old_key)
+    yield _delete_keys(
+        context,
+        [
+            source_key
+            for source_key, _ in (
+                sorted(descendants, key=lambda k: _delete_sort_key(k[0])) + object_key
+            )
+        ],
+    )
 
     return (yield _get(context, new_path, content=False, type=None, format=None))
 
@@ -803,7 +819,7 @@ def _delete(context, path):
     if not path:
         raise HTTPServerError(400, "Can't delete root")
 
-    type = _type_from_path(context, path)
+    type = yield _type_from_path(context, path)
     root_key = _key(context, path)
 
     object_key = [] if type == "directory" else [root_key]
@@ -839,11 +855,6 @@ def _delete_keys(context, keys):
         }
 
         yield _make_s3_request(context, "POST", "/", {"delete": ""}, headers, xml_body)
-
-
-@gen.coroutine
-def _delete_key(context, key):
-    yield _make_s3_request(context, "DELETE", "/" + key, {}, {}, b"")
 
 
 @gen.coroutine
@@ -904,6 +915,8 @@ def _copy(context, from_path, to_path):
         name = _COPY_REGEX.sub(".", from_name)
         to_name = yield _increment_filename(context, name, to_path, insert="-Copy")
         to_path = "{0}/{1}".format(to_path, to_name)
+    else:
+        to_name = _final_path_component(to_path)
 
     from_key = _key(context, from_path)
     to_key = _key(context, to_path)
@@ -969,7 +982,7 @@ def _list_keys(context, key_prefix, delimeter):
                 last_modified_str = _first_child_text(el, f"{namespace}LastModified")
                 last_modified = datetime.datetime.strptime(
                     last_modified_str, "%Y-%m-%dT%H:%M:%S.%fZ"
-                )
+                ).replace(tzinfo=UTC)
                 keys.append((key, last_modified))
             if el.tag == f"{namespace}CommonPrefixes":
                 # Prefixes end in '/', which we strip off
@@ -1018,13 +1031,27 @@ def _make_s3_request(context, method, path, query, api_pre_auth_headers, payload
 
     body = payload if method in ("PUT", "POST") else None
 
-    request = HTTPRequest(url, method=method, headers=headers, body=body)
+    request = HTTPRequest(
+        url,
+        method=method,
+        headers=headers,
+        body=body,
+        connect_timeout=CONNECT_TIMEOUT_SECONDS,
+        request_timeout=REQUEST_TIMEOUT_SECONDS,
+    )
 
     try:
         response = yield _fetch_with_retry(request)
     except HTTPClientError as exception:
-        if exception.response.code != 404:
-            context.logger.warning(exception.response.body)
+        # On a timeout or connection error (599) there is no response
+        if exception.code != 404:
+            context.logger.warning(
+                "S3 %s %s failed with %s: %s",
+                method,
+                path,
+                exception.code,
+                exception.response.body if exception.response else exception.message,
+            )
         raise
 
     return response
@@ -1032,6 +1059,11 @@ def _make_s3_request(context, method, path, query, api_pre_auth_headers, payload
 
 # ---------------------------------------------------------------------
 # Networking resiliency helpers
+
+
+def _server_error_code(exc):
+    """599 is Tornado's client-side code for timeouts and connection errors."""
+    return 504 if exc.code == 599 else exc.code
 
 
 def _retryable(exc):
@@ -1069,7 +1101,7 @@ def _aws_sig_v4_headers(
 ):
     algorithm = "AWS4-HMAC-SHA256"
 
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(UTC)
     amzdate = now.strftime("%Y%m%dT%H%M%SZ")
     datestamp = now.strftime("%Y%m%d")
     payload_hash = hashlib.sha256(payload).hexdigest()

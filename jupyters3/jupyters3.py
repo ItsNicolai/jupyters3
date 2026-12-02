@@ -257,8 +257,11 @@ class JupyterS3(AsyncContentsManager):
     def file_exists(self, path):
         return (yield _file_exists(self._context(), path))
 
+    # No **kwargs here: jupyter_server >= 2.11 passes require_hash and falls
+    # back to a call without it on TypeError. Accepting the argument without
+    # returning a hash makes every request with ?hash=1 fail
     @gen.coroutine
-    def get(self, path, content=True, type=None, format=None, **kwargs):
+    def get(self, path, content=True, type=None, format=None):
         return (yield _get(self._context(), path, content, type, format))
 
     @gen.coroutine

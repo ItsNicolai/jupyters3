@@ -105,7 +105,7 @@ c.JupyterS3EC2RoleAuthentication.role_name = 'my-iam-role-name'
 
 ## Differences from S3Contents
 
-- The only dependency beyond those of Jupyter Server is `tenacity`, for retries. Specifically, there is no virtual filesystem library such as S3FS used, boto3 is not used, and Tornado is used as the HTTP client.
+- The only dependency beyond those of Jupyter Server is `tenacity`, for retries. It is not installed automatically: `pip install tenacity`. Specifically, there is no virtual filesystem library such as S3FS used, boto3 is not used, and Tornado is used as the HTTP client.
 
 - Checkpoints are also saved to S3, under the key `<file_name>/.checkpoints/`.
 
